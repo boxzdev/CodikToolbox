@@ -1,0 +1,117 @@
+# Checks every upload, and merges a creator's removal of their own item.
+# It runs from this repository's copy and never runs anything a pull request contains.
+name: Toolbox check
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          python3 - <<'PY'
+          import io, json, os, re, sys, urllib.parse, urllib.request, zipfile
+
+          API = "https://api.github.com"
+          REPO = os.environ["REPO"]
+          NUMBER = os.environ["PR"]
+          MAX = 10 * 1024 * 1024
+
+          def call(method, path, body=None, raw=False):
+              req = urllib.request.Request(API + path, method=method,
+                  data=json.dumps(body).encode() if body is not None else None,
+                  headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                           "Accept": "application/vnd.github.raw+json" if raw else "application/vnd.github+json"})
+              with urllib.request.urlopen(req) as r:
+                  data = r.read(MAX + 1)
+              if raw:
+                  return data
+              return json.loads(data or b"null")
+
+          def fail(why):
+              call("POST", f"/repos/{REPO}/issues/{NUMBER}/comments", {"body": "Automatic check failed: " + why})
+              sys.exit("REJECT: " + why)
+
+          pr = call("GET", f"/repos/{REPO}/pulls/{NUMBER}")
+          author = pr["user"]["login"]
+          sha = pr["head"]["sha"]
+          if pr["changed_files"] > 10:
+              fail("too many files in one request")
+          files = call("GET", f"/repos/{REPO}/pulls/{NUMBER}/files?per_page=100")
+
+          folders = set()
+          for f in files:
+              parts = f["filename"].split("/")
+              if len(parts) != 4 or parts[0] != "items" or parts[1] != author:
+                  fail("you can only change your own folder, items/" + author + "/")
+              if not re.fullmatch(r"[a-z0-9-]{1,80}", parts[2]):
+                  fail("bad item folder name")
+              if f.get("previous_filename"):
+                  fail("renaming is not allowed")
+              folders.add(parts[2])
+          if len(folders) != 1:
+              fail("one item per request")
+
+          # the creator removing their own item: merged without waiting
+          if all(f["status"] == "removed" for f in files):
+              call("PUT", f"/repos/{REPO}/pulls/{NUMBER}/merge", {"sha": sha, "merge_method": "squash"})
+              print("Removal merged")
+              sys.exit(0)
+
+          if any(f["status"] != "added" for f in files):
+              fail("an item cannot be changed, delete it and upload it again")
+          names = {f["filename"].split("/")[3]: f["filename"] for f in files}
+          if not {"item.json", "package.zip"} <= set(names) or not set(names) <= {"item.json", "package.zip", "preview.png"}:
+              fail("an item is item.json, package.zip and an optional preview.png")
+
+          head = pr["head"]["repo"]["full_name"]
+          def content(name):
+              data = call("GET", f"/repos/{head}/contents/{urllib.parse.quote(names[name])}?ref={sha}", raw=True)
+              if len(data) > MAX:
+                  fail(name + " is larger than 10 MB")
+              return data
+
+          try:
+              info = json.loads(content("item.json"))
+              assert isinstance(info, dict) and 0 < len(str(info.get("name", ""))) <= 60
+              assert len(str(info.get("description", ""))) <= 2000 and len(str(info.get("license", ""))) <= 200
+          except (ValueError, AssertionError):
+              fail("item.json is not valid")
+
+          if "preview.png" in names and (len(content("preview.png")) > 1024 * 1024 or content("preview.png")[:8] != b"\x89PNG\r\n\x1a\n"):
+              fail("preview.png must be a PNG under 1 MB")
+
+          listing = []
+          try:
+              with zipfile.ZipFile(io.BytesIO(content("package.zip"))) as z:
+                  entries = [e for e in z.infolist() if not e.is_dir()]
+                  if not entries or len(entries) > 200:
+                      fail("a package holds 1 to 200 files")
+                  if sum(e.file_size for e in entries) > 3 * MAX:
+                      fail("the package unpacks to more than 30 MB")
+                  for e in entries:
+                      p = e.filename
+                      if (not p.startswith(("workspace/", "assets/")) or "\\" in p or p.lower().endswith(".java")
+                              or any(part == "" or part.startswith(".") for part in p.split("/"))):
+                          fail("file not allowed in the package: " + p)
+                      listing.append(f"{p}  ({e.file_size} bytes)")
+          except zipfile.BadZipFile:
+              fail("package.zip is not a zip file")
+
+          call("POST", f"/repos/{REPO}/issues/{NUMBER}/comments", {"body":
+              "Automatic check passed. Waiting for the administrator.\n\n```\n"
+              + "\n".join(listing).replace("`", "'") + "\n```"})
+          print("OK")
+          PY
